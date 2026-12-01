@@ -7,7 +7,7 @@ struct Metadata: ProviderMetadata {
 }
 
 public class OfrepClientProvider: FeatureProvider {
-    private let eventHandler = EventHandler()
+    private let statusTracker = ProviderStatusTracker()
     private var evaluationContext: OpenFeature.EvaluationContext?
 
     private var options: OfrepProviderOptions
@@ -29,11 +29,51 @@ public class OfrepClientProvider: FeatureProvider {
     public var hooks: [any Hook] = []
     public var metadata: ProviderMetadata = Metadata()
 
-    public func observe() -> AnyPublisher<OpenFeature.ProviderEvent?, Never> {
-            return eventHandler.observe()
+    public var status: ProviderStatus { statusTracker.status }
+
+    public func observe() -> AnyPublisher<ProviderEvent, Never> {
+        return statusTracker.observe()
     }
 
-    public func initialize(initialContext: (any OpenFeature.EvaluationContext)?) async throws {
+    public func initialize(initialContext: (any EvaluationContext)?) -> Future<Void, Never> {
+        Future { promise in
+            Task {
+                do {
+                    try await self.initializeAsync(initialContext: initialContext)
+                    self.statusTracker.send(.ready(nil))
+                } catch {
+                    self.statusTracker.send(.error(Self.eventDetails(for: error)))
+                }
+                promise(.success(()))
+            }
+        }
+    }
+
+    public func onContextSet(oldContext: (any EvaluationContext)?,
+                             newContext: any EvaluationContext) -> Future<Void, Never> {
+        Future { promise in
+            Task {
+                self.statusTracker.send(.reconciling(nil))
+                do {
+                    try await self.onContextSetAsync(newContext: newContext)
+                    self.statusTracker.send(.contextChanged(nil))
+                } catch {
+                    self.statusTracker.send(.error(Self.eventDetails(for: error)))
+                }
+                promise(.success(()))
+            }
+        }
+    }
+
+    private static func eventDetails(for error: Error) -> ProviderEventDetails {
+        if case OpenFeatureError.providerFatalError = error {
+            return ProviderEventDetails(message: error.localizedDescription, errorCode: .providerFatal)
+        }
+        return ProviderEventDetails(message: error.localizedDescription,
+                                    errorCode: (error as? OpenFeatureError)?.errorCode() ?? .general)
+    }
+
+    private func initializeAsync(initialContext: (any EvaluationContext)?) async throws {
         self.evaluationContext = initialContext
         do {
             let status = try await self.evaluateFlags(context: self.evaluationContext)
@@ -56,8 +96,7 @@ public class OfrepClientProvider: FeatureProvider {
         }
     }
 
-    public func onContextSet(oldContext: (any OpenFeature.EvaluationContext)?,
-                             newContext: any OpenFeature.EvaluationContext) async throws {
+    private func onContextSetAsync(newContext: any EvaluationContext) async throws {
         self.evaluationContext = newContext
         do {
             let status = try await self.evaluateFlags(context: newContext)
@@ -271,12 +310,12 @@ public class OfrepClientProvider: FeatureProvider {
                 do {
                     let status = try await weakSelf.evaluateFlags(context: weakSelf.evaluationContext)
                     if status == .successWithChanges {
-                        weakSelf.eventHandler.send(.configurationChanged)
+                        weakSelf.statusTracker.send(.configurationChanged(nil))
                     }
                 } catch let error as OfrepError {
                     switch error {
                     case .apiTooManyRequestsError:
-                        weakSelf.eventHandler.send(.stale)
+                        weakSelf.statusTracker.send(.stale(nil))
                         throw error
                     default:
                         throw error
