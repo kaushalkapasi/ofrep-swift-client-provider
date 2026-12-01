@@ -319,10 +319,12 @@ class OfrepApiTests: XCTestCase {
         let ofrepAPI = OfrepAPI(networkingService: mockService, options: options)
         do {
             let (_, httpResp) = try await ofrepAPI.postBulkEvaluateFlags(context: defaultEvaluationContext)
-            XCTAssertNotNil(httpResp.value(forHTTPHeaderField: "ETag"))
+            let etag = httpResp.value(forHTTPHeaderField: "ETag")
+            XCTAssertNotNil(etag)
 
-            let (_, httpResp2) = try await ofrepAPI.postBulkEvaluateFlags(context: defaultEvaluationContext)
+            let (_, httpResp2) = try await ofrepAPI.postBulkEvaluateFlags(context: defaultEvaluationContext, etag: etag)
             XCTAssertEqual(httpResp2.statusCode, 304)
+            XCTAssertEqual(mockService.lastRequest?.value(forHTTPHeaderField: "If-None-Match"), etag)
         } catch {
             XCTFail("Caught an unexpected error type: \(error)")
         }

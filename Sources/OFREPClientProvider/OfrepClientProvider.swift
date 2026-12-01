@@ -8,14 +8,22 @@ struct Metadata: ProviderMetadata {
 
 public class OfrepClientProvider: FeatureProvider {
     private let statusTracker = ProviderStatusTracker()
-    private var evaluationContext: OpenFeature.EvaluationContext?
-
     private var options: OfrepProviderOptions
     private let ofrepAPI: OfrepAPI
 
-    private var inMemoryCache: [String: OfrepEvaluationResponseFlag] = [:]
+    // All mutable state below is guarded by `lock`: polling, lifecycle calls and
+    // flag evaluations run on different threads.
+    private let lock = NSLock()
+    private var evaluationContext: EvaluationContext?
+    /// Incremented on every context change; results fetched for an older generation are dropped.
+    private var generation = 0
+    /// nil until flags are loaded for the current context; a loaded cache may be empty.
+    private var inMemoryCache: [String: OfrepEvaluationResponseFlag]?
+    /// ETag of the response `inMemoryCache` was built from; always updated together with it.
+    private var etag: String?
     private var apiRetryAfter: Date?
     private var timer: DispatchSourceTimer?
+    private var pollInFlight = false
 
     public init(options: OfrepProviderOptions) {
         self.options = options
@@ -35,14 +43,36 @@ public class OfrepClientProvider: FeatureProvider {
         return statusTracker.observe()
     }
 
+    deinit {
+        timer?.cancel()
+    }
+
     public func initialize(initialContext: (any EvaluationContext)?) -> Future<Void, Never> {
         Future { promise in
+            // Claim the generation synchronously: the SDK serializes lifecycle calls, but not the Tasks they start.
+            let generation = self.beginContext(initialContext)
             Task {
+                var isFatal = false
                 do {
-                    try await self.initializeAsync(initialContext: initialContext)
-                    self.statusTracker.send(.ready(nil))
+                    switch try await self.evaluateFlags(context: initialContext, generation: generation) {
+                    case .successWithChanges, .successNoChanges:
+                        self.statusTracker.send(.ready(nil))
+                    case .rateLimited:
+                        self.statusTracker.send(.error(ProviderEventDetails(
+                            message: "rate limited by the OFREP API", errorCode: .general)))
+                    case .outdated:
+                        break // a context change superseded this call and reports its own status
+                    }
+                } catch OfrepError.apiUnauthorizedError, OfrepError.forbiddenError {
+                    isFatal = true
+                    self.statusTracker.send(.error(ProviderEventDetails(
+                        message: "the OFREP API rejected the provider's credentials", errorCode: .providerFatal)))
                 } catch {
                     self.statusTracker.send(.error(Self.eventDetails(for: error)))
+                }
+                // Poll even after a non-fatal failure so the provider can recover on its own.
+                if !isFatal && self.options.pollInterval > 0 {
+                    self.startPolling(pollInterval: self.options.pollInterval)
                 }
                 promise(.success(()))
             }
@@ -52,67 +82,59 @@ public class OfrepClientProvider: FeatureProvider {
     public func onContextSet(oldContext: (any EvaluationContext)?,
                              newContext: any EvaluationContext) -> Future<Void, Never> {
         Future { promise in
+            let generation = self.beginContext(newContext)
+            self.statusTracker.send(.reconciling(nil))
             Task {
-                self.statusTracker.send(.reconciling(nil))
-                do {
-                    try await self.onContextSetAsync(newContext: newContext)
-                    self.statusTracker.send(.contextChanged(nil))
-                } catch {
-                    self.statusTracker.send(.error(Self.eventDetails(for: error)))
+                if let event = await self.reconcile(context: newContext, generation: generation) {
+                    self.statusTracker.send(event)
                 }
                 promise(.success(()))
             }
         }
     }
 
+    /// Fetches flags for a new context. Returns the event to emit, or nil if a newer context superseded it.
+    private func reconcile(context: EvaluationContext, generation: Int) async -> ProviderEvent? {
+        let failure: ProviderEventDetails
+        do {
+            switch try await evaluateFlags(context: context, generation: generation) {
+            case .successWithChanges, .successNoChanges:
+                return .contextChanged(nil)
+            case .outdated:
+                return nil
+            case .rateLimited:
+                failure = ProviderEventDetails(message: "rate limited by the OFREP API", errorCode: .general)
+            }
+        } catch {
+            failure = Self.eventDetails(for: error)
+        }
+        // Never serve the previous context's flags for the new one. Polling reloads them and emits .ready.
+        let isCurrent = locked { () -> Bool in
+            guard generation == self.generation else { return false }
+            inMemoryCache = nil
+            etag = nil
+            return true
+        }
+        return isCurrent ? .error(failure) : nil
+    }
+
+    private func beginContext(_ context: EvaluationContext?) -> Int {
+        locked {
+            evaluationContext = context
+            generation += 1
+            return generation
+        }
+    }
+
     private static func eventDetails(for error: Error) -> ProviderEventDetails {
-        if case OpenFeatureError.providerFatalError = error {
-            return ProviderEventDetails(message: error.localizedDescription, errorCode: .providerFatal)
-        }
-        return ProviderEventDetails(message: error.localizedDescription,
-                                    errorCode: (error as? OpenFeatureError)?.errorCode() ?? .general)
+        ProviderEventDetails(message: error.localizedDescription,
+                             errorCode: (error as? OpenFeatureError)?.errorCode() ?? .general)
     }
 
-    private func initializeAsync(initialContext: (any EvaluationContext)?) async throws {
-        self.evaluationContext = initialContext
-        do {
-            let status = try await self.evaluateFlags(context: self.evaluationContext)
-            if self.options.pollInterval > 0 {
-                self.startPolling(pollInterval: self.options.pollInterval)
-            }
-
-            if status == .successWithChanges {
-                return
-            }
-
-            throw OpenFeatureError.generalError(message: "impossible to initialize the provider, receive unknown status")
-        } catch {
-            switch error {
-            case OfrepError.apiUnauthorizedError, OfrepError.forbiddenError:
-                throw OpenFeatureError.providerFatalError(message: error.localizedDescription)
-            default:
-                throw error
-            }
-        }
-    }
-
-    private func onContextSetAsync(newContext: any EvaluationContext) async throws {
-        self.evaluationContext = newContext
-        do {
-            let status = try await self.evaluateFlags(context: newContext)
-            if status == .successWithChanges || status == .successNoChanges {
-                return
-            }
-        } catch let error as OfrepError {
-            switch error {
-            case .apiTooManyRequestsError:
-                return // we want to stay stale in that case so we ignore the error.
-            default:
-                throw error
-            }
-        } catch {
-            throw error
-        }
+    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
     }
 
     public func getBooleanEvaluation(key: String, defaultValue: Bool,
@@ -207,7 +229,10 @@ public class OfrepClientProvider: FeatureProvider {
     }
 
     private func genericEvaluation(key: String) throws -> OfrepEvaluationResponseFlag {
-        guard let flagCached = self.inMemoryCache[key] else {
+        guard let cache = locked({ inMemoryCache }) else {
+            throw OpenFeatureError.providerNotReadyError
+        }
+        guard let flagCached = cache[key] else {
             throw OpenFeatureError.flagNotFoundError(key: key)
         }
 
@@ -232,52 +257,55 @@ public class OfrepClientProvider: FeatureProvider {
         return flagCached
     }
 
-    private func evaluateFlags(context: EvaluationContext?) async throws -> BulkEvaluationStatus {
-        if self.apiRetryAfter != nil && self.apiRetryAfter! > Date() {
-            // we don't want to call the API because we got a 429
-            return BulkEvaluationStatus.rateLimited
+    private func evaluateFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
+        let (retryAfter, currentETag) = locked {
+            (apiRetryAfter, generation == self.generation ? etag : nil)
+        }
+        if let retryAfter = retryAfter, retryAfter > Date() {
+            return .rateLimited // don't call the API before the Retry-After date of a previous 429
         }
 
+        let result: (OfrepEvaluationResponse, HTTPURLResponse)
         do {
-            let (ofrepEvalResponse, httpResp) = try await self.ofrepAPI.postBulkEvaluateFlags(context: context)
+            result = try await ofrepAPI.postBulkEvaluateFlags(context: context, etag: currentETag)
+        } catch OfrepError.apiTooManyRequestsError(let response) {
+            locked { apiRetryAfter = Self.getRetryAfterDate(from: response) }
+            throw OfrepError.apiTooManyRequestsError(response: response)
+        }
+        let (evaluationResponse, httpResponse) = result
 
-            if httpResp.statusCode == 304 {
-                return BulkEvaluationStatus.successNoChanges
-            }
+        if httpResponse.statusCode == 304 {
+            return locked { generation == self.generation } ? .successNoChanges : .outdated
+        }
+        if evaluationResponse.isError() {
+            throw Self.bulkError(for: evaluationResponse)
+        }
 
-            if ofrepEvalResponse.isError() {
-                switch ofrepEvalResponse.errorCode {
-                case .providerNotReady:
-                    throw OpenFeatureError.providerNotReadyError
-                case .parseError:
-                    throw OpenFeatureError.parseError(message: ofrepEvalResponse.errorDetails ?? "impossible to parse")
-                case .targetingKeyMissing:
-                    throw OpenFeatureError.targetingKeyMissingError
-                case .invalidContext:
-                    throw OpenFeatureError.invalidContextError
-                default:
-                    throw OpenFeatureError.generalError(message: ofrepEvalResponse.errorDetails ?? "")
-                }
-            }
+        let newCache = Dictionary(
+            evaluationResponse.flags.compactMap { flag in flag.key.map { ($0, flag) } },
+            uniquingKeysWith: { _, last in last })
+        let newETag = httpResponse.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : $0 }
+        return locked {
+            guard generation == self.generation else { return .outdated }
+            etag = newETag
+            guard newCache != inMemoryCache else { return .successNoChanges }
+            inMemoryCache = newCache
+            return .successWithChanges
+        }
+    }
 
-            var inMemoryCacheNew: [String: OfrepEvaluationResponseFlag] = [:]
-            for flag in ofrepEvalResponse.flags {
-                if let key = flag.key {
-                    inMemoryCacheNew[key] = flag
-                }
-            }
-            self.inMemoryCache = inMemoryCacheNew
-            return BulkEvaluationStatus.successWithChanges
-        } catch let error as OfrepError {
-            switch error {
-            case .apiTooManyRequestsError(let response):
-                self.apiRetryAfter = Self.getRetryAfterDate(from: response)
-                throw error
-            default:
-                throw error
-            }
-        } catch {
-            throw error
+    private static func bulkError(for response: OfrepEvaluationResponse) -> OpenFeatureError {
+        switch response.errorCode {
+        case .providerNotReady:
+            return .providerNotReadyError
+        case .parseError:
+            return .parseError(message: response.errorDetails ?? "impossible to parse")
+        case .targetingKeyMissing:
+            return .targetingKeyMissingError
+        case .invalidContext:
+            return .invalidContextError
+        default:
+            return .generalError(message: response.errorDetails ?? "")
         }
     }
 
@@ -302,30 +330,52 @@ public class OfrepClientProvider: FeatureProvider {
     }
 
     private func startPolling(pollInterval: TimeInterval) {
-        timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
-        timer?.schedule(deadline: .now(), repeating: pollInterval, leeway: .milliseconds(100))
-        timer?.setEventHandler { [weak self] in
-            guard let weakSelf = self else { return }
-            Task {
-                do {
-                    let status = try await weakSelf.evaluateFlags(context: weakSelf.evaluationContext)
-                    if status == .successWithChanges {
-                        weakSelf.statusTracker.send(.configurationChanged(nil))
-                    }
-                } catch let error as OfrepError {
-                    switch error {
-                    case .apiTooManyRequestsError:
-                        weakSelf.statusTracker.send(.stale(nil))
-                        throw error
-                    default:
-                        throw error
-                    }
-                } catch {
-                    throw error
-                }
+        let newTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+        // The first tick is one interval out: the flags were just fetched.
+        newTimer.schedule(deadline: .now() + pollInterval, repeating: pollInterval, leeway: .milliseconds(100))
+        newTimer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            Task { await self.poll() }
+        }
+        let previous = locked { () -> DispatchSourceTimer? in
+            defer { timer = newTimer }
+            return timer
+        }
+        previous?.cancel()
+        newTimer.resume()
+    }
+
+    private func poll() async {
+        // Skip the tick if the previous poll is still running, so results can't land out of order.
+        let snapshot = locked { () -> (context: EvaluationContext?, generation: Int)? in
+            guard !pollInFlight else { return nil }
+            pollInFlight = true
+            return (evaluationContext, generation)
+        }
+        guard let snapshot = snapshot else { return }
+        defer { locked { pollInFlight = false } }
+
+        do {
+            switch try await evaluateFlags(context: snapshot.context, generation: snapshot.generation) {
+            case .successWithChanges:
+                recoverIfNeeded()
+                statusTracker.send(.configurationChanged(nil))
+            case .successNoChanges:
+                recoverIfNeeded()
+            case .rateLimited, .outdated:
+                break
+            }
+        } catch {
+            // Cached flags are still served, they may just be out of date.
+            if status == .ready {
+                statusTracker.send(.stale(nil))
             }
         }
+    }
 
-        timer?.resume()
+    private func recoverIfNeeded() {
+        if status == .stale || status == .error {
+            statusTracker.send(.ready(nil))
+        }
     }
 }

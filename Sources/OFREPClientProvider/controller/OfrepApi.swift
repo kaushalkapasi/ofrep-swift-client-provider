@@ -3,7 +3,6 @@ import OpenFeature
 
 class OfrepAPI {
     private let networkingService: NetworkingService
-    private var etag: String = ""
     private let options: OfrepProviderOptions
 
     init(networkingService: NetworkingService, options: OfrepProviderOptions) {
@@ -12,7 +11,8 @@ class OfrepAPI {
     }
 
     // swiftlint:disable:next function_body_length cyclomatic_complexity
-    func postBulkEvaluateFlags(context: EvaluationContext?) async throws -> (OfrepEvaluationResponse, HTTPURLResponse) {
+    func postBulkEvaluateFlags(context: EvaluationContext?,
+                               etag: String? = nil) async throws -> (OfrepEvaluationResponse, HTTPURLResponse) {
         guard let context = context else {
             throw OpenFeatureError.invalidContextError
         }
@@ -37,7 +37,7 @@ class OfrepAPI {
             }
         }
 
-        if etag != "" {
+        if let etag = etag, !etag.isEmpty {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
@@ -62,17 +62,9 @@ class OfrepAPI {
             return (OfrepEvaluationResponse(flags: [], errorCode: nil, errorDetails: nil), httpResponse)
         }
 
-        // Store ETag to use it in the next request
-        if let etagHeaderValue = httpResponse.value(forHTTPHeaderField: "ETag") {
-            if etagHeaderValue != "" && httpResponse.statusCode == 200 {
-                etag = etagHeaderValue
-            }
-        }
-
         do {
             let dto = try JSONDecoder().decode(EvaluationResponseDTO.self, from: data)
-            let evaluationResponse = OfrepEvaluationResponse.fromEvaluationResponseDTO(dto: dto)
-            return (evaluationResponse, httpResponse)
+            return (OfrepEvaluationResponse.fromEvaluationResponseDTO(dto: dto), httpResponse)
         } catch {
             throw OfrepError.unmarshallError(error: error)
         }

@@ -770,4 +770,122 @@ class ProviderTests: XCTestCase {
         XCTAssertEqual(details.value, Value.list([Value.string("1")]))
         XCTAssertEqual(details.flagKey, "bool-flag")
     }
+
+    // MARK: - Concurrency & lifecycle
+
+    private func makeProvider(_ service: NetworkingService, pollInterval: TimeInterval = 0) -> OfrepClientProvider {
+        OfrepClientProvider(options: OfrepProviderOptions(
+            endpoint: "http://localhost:1031/", pollInterval: pollInterval, networkService: service))
+    }
+
+    func testShouldDropResultOfSupersededContextChange() async {
+        let service = ScriptedNetworkingService { key, _ in
+            switch key {
+            case "slow": return ScriptedNetworkingService.flags(variant: "slow", delay: 0.5)
+            default: return ScriptedNetworkingService.flags(variant: key)
+            }
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service), initialContext: ImmutableContext(targetingKey: "init"))
+
+        // Second change arrives while the first one's request is still in flight.
+        api.setEvaluationContext(evaluationContext: ImmutableContext(targetingKey: "slow"))
+        await api.setEvaluationContextAndWait(evaluationContext: ImmutableContext(targetingKey: "fast"))
+        try? await Task.sleep(nanoseconds: 800_000_000) // let the slow response land
+
+        let details = api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false)
+        XCTAssertEqual(details.variant, "fast", "a late response for an older context must not overwrite the cache")
+        XCTAssertEqual(api.getProviderStatus(), .ready)
+    }
+
+    func testShouldClearFlagsWhenContextChangeIsRateLimitedAndRecoverByPolling() async {
+        let service = ScriptedNetworkingService { key, call in
+            if key == "user-b" && call == 0 {
+                return .init(status: 429, headers: ["Retry-After": "1"])
+            }
+            return ScriptedNetworkingService.flags(variant: key)
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service, pollInterval: 1),
+                                     initialContext: ImmutableContext(targetingKey: "user-a"))
+        let recorder = EventRecorder(api.observe().dropFirst().eraseToAnyPublisher())
+
+        await api.setEvaluationContextAndWait(evaluationContext: ImmutableContext(targetingKey: "user-b"))
+        let duringRateLimit = api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false)
+        XCTAssertEqual(duringRateLimit.errorCode, .providerNotReady, "user-a's flags must not be served to user-b")
+        XCTAssertEqual(api.getProviderStatus(), .error)
+
+        await waitUntil { recorder.kinds.count >= 4 }
+        XCTAssertEqual(recorder.kinds, ["reconciling", "error", "ready", "configurationChanged"])
+        XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).variant, "user-b")
+    }
+
+    func testShouldGoStaleWhenPollingFailsAndRecover() async {
+        let service = ScriptedNetworkingService { _, call in
+            switch call {
+            case 0: return ScriptedNetworkingService.flags(variant: "a")
+            case 1: return .init(status: 500)
+            default: return ScriptedNetworkingService.flags(variant: "b")
+            }
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service, pollInterval: 1),
+                                     initialContext: ImmutableContext(targetingKey: "user"))
+        let recorder = EventRecorder(api.observe().dropFirst().eraseToAnyPublisher())
+
+        await waitUntil { recorder.kinds.count >= 3 }
+        XCTAssertEqual(recorder.kinds, ["stale", "ready", "configurationChanged"])
+        XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).variant, "b")
+    }
+
+    func testShouldRecoverFromFailedInitializationAndKeepETagInSyncWithCache() async {
+        let service = ScriptedNetworkingService { _, call in
+            switch call {
+            case 0: return .init(headers: ["ETag": "bad"], body: "{not json")
+            case 1: return ScriptedNetworkingService.flags(variant: "a", etag: "good")
+            default: return .init(status: 304)
+            }
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service, pollInterval: 1),
+                                     initialContext: ImmutableContext(targetingKey: "user"))
+        XCTAssertEqual(api.getProviderStatus(), .error)
+
+        await waitUntil { service.requests.count >= 3 }
+        let sentETags = service.requests.map { $0.value(forHTTPHeaderField: "If-None-Match") }
+        XCTAssertEqual(sentETags.prefix(3), [nil, nil, "good"], "an ETag is only sent for flags actually in the cache")
+        XCTAssertEqual(api.getProviderStatus(), .ready)
+        XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).variant, "a")
+    }
+
+    func testShouldNotPollBeforeFirstInterval() async {
+        let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "a") }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service, pollInterval: 1),
+                                     initialContext: ImmutableContext(targetingKey: "user"))
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(service.requests.count, 1, "the first poll should wait one full interval after initialize")
+    }
+
+    func testShouldReturnProviderNotReadyUntilFlagsAreLoaded() async {
+        let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "a", delay: 0.5) }
+        let provider = makeProvider(service)
+        let api = OpenFeatureAPI()
+        api.setProvider(provider: provider, initialContext: ImmutableContext(targetingKey: "user"))
+        await waitUntil { !service.requests.isEmpty }
+        let beforeLoad = api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false)
+        XCTAssertEqual(beforeLoad.errorCode, .providerNotReady)
+        XCTAssertEqual(beforeLoad.value, false)
+
+        await waitUntil { provider.status == .ready }
+        XCTAssertEqual(api.getClient().getBooleanDetails(key: "unknown", defaultValue: false).errorCode, .flagNotFound)
+    }
+
+    func testShouldReturnFlagNotFoundWhenServerReturnsNoFlags() async {
+        let service = ScriptedNetworkingService { _, _ in .init(body: #"{"flags":[]}"#) }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service), initialContext: ImmutableContext(targetingKey: "user"))
+        XCTAssertEqual(api.getProviderStatus(), .ready)
+        XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).errorCode, .flagNotFound)
+    }
 }
