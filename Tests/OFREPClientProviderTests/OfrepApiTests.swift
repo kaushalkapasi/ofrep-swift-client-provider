@@ -327,4 +327,54 @@ class OfrepApiTests: XCTestCase {
             XCTFail("Caught an unexpected error type: \(error)")
         }
     }
+
+    func testShouldSerializeDateContextValuesAsISO8601() async throws {
+        let mockService = MockNetworkingService(mockStatus: 200)
+        let ofrepAPI = OfrepAPI(networkingService: mockService, options: options)
+        let date = Date(timeIntervalSince1970: 1_704_164_645) // 2024-01-02T03:04:05Z
+        defaultEvaluationContext = defaultEvaluationContext.withAttributes([
+            "signup": .date(date),
+            "nested": .structure(["at": .date(date)]),
+        ])
+
+        _ = try await ofrepAPI.postBulkEvaluateFlags(context: defaultEvaluationContext)
+
+        let body = try XCTUnwrap(mockService.lastRequest?.httpBody)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let context = try XCTUnwrap(json["context"] as? [String: Any])
+        XCTAssertEqual(context["signup"] as? String, "2024-01-02T03:04:05Z")
+        XCTAssertEqual((context["nested"] as? [String: Any])?["at"] as? String, "2024-01-02T03:04:05Z")
+        XCTAssertEqual(context["targetingKey"] as? String, "ede04e44-463d-40d1-8fc0-b1d6855578d0")
+    }
+
+    func testShouldThrowInsteadOfCrashingOnNonJSONContextValue() async throws {
+        let mockService = MockNetworkingService(mockStatus: 200)
+        let ofrepAPI = OfrepAPI(networkingService: mockService, options: options)
+        defaultEvaluationContext = defaultEvaluationContext.withAttribute(key: "ratio", value: .double(.nan))
+        do {
+            _ = try await ofrepAPI.postBulkEvaluateFlags(context: defaultEvaluationContext)
+            XCTFail("Should throw an exception")
+        } catch OpenFeatureError.invalidContextError {
+            XCTAssertEqual(mockService.callCounter, 0, "no request should be sent")
+        }
+    }
+
+    func testShouldDecodeWholeNumberAsDouble() throws {
+        let value = try JSONDecoder().decode(JSONValue.self, from: Data("1.0".utf8))
+        XCTAssertEqual(value.asDouble(), 1.0)
+        XCTAssertEqual(value.asInteger(), 1)
+    }
+
+    func testShouldReadRetryAfterCaseInsensitively() throws {
+        let url = try XCTUnwrap(URL(string: "http://localhost:1031/"))
+        let seconds = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
+                                      headerFields: ["retry-after": "120"])!
+        let retryAt = try XCTUnwrap(OfrepClientProvider.getRetryAfterDate(from: seconds))
+        XCTAssertEqual(retryAt.timeIntervalSinceNow, 120, accuracy: 5)
+
+        let httpDate = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
+                                       headerFields: ["retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"])!
+        XCTAssertEqual(OfrepClientProvider.getRetryAfterDate(from: httpDate),
+                       Date(timeIntervalSince1970: 1_445_412_480))
+    }
 }

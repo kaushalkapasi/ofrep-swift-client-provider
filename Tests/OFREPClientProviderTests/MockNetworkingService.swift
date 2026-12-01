@@ -7,6 +7,7 @@ public class MockNetworkingService: NetworkingService {
     var mockStatus: Int
     var mockURLResponse: URLResponse?
     var callCounter = 0
+    var lastRequest: URLRequest?
 
     public init(mockData: Data? = nil, mockStatus: Int = 200, mockURLResponse: URLResponse? = nil) {
         self.mockData = mockData
@@ -19,6 +20,7 @@ public class MockNetworkingService: NetworkingService {
 
     public func doRequest(for request: URLRequest) async throws -> (Data, URLResponse) {
         callCounter += 1
+        lastRequest = request
         guard let jsonDictionary = try JSONSerialization.jsonObject(with: request.httpBody!, options: []) as? [String: Any] else {
             throw OpenFeatureError.invalidContextError
         }

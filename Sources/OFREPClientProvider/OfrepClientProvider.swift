@@ -271,7 +271,7 @@ public class OfrepClientProvider: FeatureProvider {
         } catch let error as OfrepError {
             switch error {
             case .apiTooManyRequestsError(let response):
-                self.apiRetryAfter = getRetryAfterDate(from: response.allHeaderFields)
+                self.apiRetryAfter = Self.getRetryAfterDate(from: response)
                 throw error
             default:
                 throw error
@@ -281,9 +281,9 @@ public class OfrepClientProvider: FeatureProvider {
         }
     }
 
-    private func getRetryAfterDate(from headers: [AnyHashable: Any]) -> Date? {
-        // Retrieve the Retry-After value from headers
-        guard let retryAfterValue = headers["Retry-After"] as? String else {
+    static func getRetryAfterDate(from response: HTTPURLResponse) -> Date? {
+        // value(forHTTPHeaderField:) is case-insensitive; HTTP/2 servers send `retry-after`.
+        guard let retryAfterValue = response.value(forHTTPHeaderField: "Retry-After") else {
             return nil
         }
 
