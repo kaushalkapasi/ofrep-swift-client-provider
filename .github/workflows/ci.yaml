@@ -37,9 +37,8 @@ jobs:
 
   SwiftLint:
     runs-on: ubuntu-latest
+    container: ghcr.io/realm/swiftlint@sha256:f47e083201e47a136cda5ae847595bfe00226c444ca226fa74fa5dc648a9b057 # 0.65.1
     steps:
       - uses: actions/checkout@v4
-      - name: GitHub Action for SwiftLint
-        uses: norio-nomura/action-swiftlint@3.2.1
-        with:
-          args: --config .swiftlint.yml
+      - name: SwiftLint
+        run: swiftlint lint --reporter github-actions-logging
