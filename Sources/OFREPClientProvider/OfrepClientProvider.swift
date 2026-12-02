@@ -27,11 +27,7 @@ public class OfrepClientProvider: FeatureProvider {
 
     public init(options: OfrepProviderOptions) {
         self.options = options
-        var networkService: NetworkingService = URLSession.shared
-        if let netSer = self.options.networkService {
-            networkService = netSer
-        }
-        self.ofrepAPI = OfrepAPI(networkingService: networkService, options: self.options)
+        self.ofrepAPI = OfrepAPI(networkingService: options.networkService ?? URLSession.shared, options: options)
     }
 
     public var hooks: [any Hook] = []
@@ -197,40 +193,14 @@ public class OfrepClientProvider: FeatureProvider {
     public func getObjectEvaluation(key: String, defaultValue: Value,
                                     context: EvaluationContext?) throws -> ProviderEvaluation<Value> {
         let flagCached = try genericEvaluation(key: key)
-        let objValue = flagCached.value?.asObject()
-        let arrayValue = flagCached.value?.asArray()
-
-        if objValue == nil && arrayValue == nil {
+        guard let value = flagCached.value, value.asObject() != nil || value.asArray() != nil else {
             throw OpenFeatureError.typeMismatchError
         }
-
-        if objValue != nil {
-            var convertedValue: [String: Value] = [:]
-            objValue?.forEach { key, value in
-                convertedValue[key] = value.toValue()
-            }
-
-            return ProviderEvaluation<Value>(
-                value: Value.structure(convertedValue),
-                flagMetadata: flagCached.flagMetadata ?? [:],
-                variant: flagCached.variant,
-                reason: flagCached.reason)
-        }
-
-        if arrayValue != nil {
-            var convertedValue: [Value] = []
-            arrayValue?.forEach { item in
-                convertedValue.append(item.toValue())
-            }
-            return ProviderEvaluation<Value>(
-                value: Value.list(convertedValue),
-                flagMetadata: flagCached.flagMetadata ?? [:],
-                variant: flagCached.variant,
-                reason: flagCached.reason
-            )
-        }
-        throw OpenFeatureError.generalError(
-            message: "impossible to evaluate the flag because it is not a list or a dictionnary")
+        return ProviderEvaluation<Value>(
+            value: value.toValue(),
+            flagMetadata: flagCached.flagMetadata ?? [:],
+            variant: flagCached.variant,
+            reason: flagCached.reason)
     }
 
     private func genericEvaluation(key: String) throws -> OfrepEvaluationResponseFlag {
