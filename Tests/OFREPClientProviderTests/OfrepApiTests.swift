@@ -204,75 +204,41 @@ class OfrepApiTests: XCTestCase {
         }
     }
 
-    func testShouldThrowInvalidContextWithNilContext() async throws {
-        let mockResponse = "{}"
-        let mockService = MockNetworkingService(mockData: mockResponse.data(using: .utf8), mockStatus: 500)
+    func testShouldSendEmptyContextWhenContextIsNil() async throws {
+        let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "a") }
+        let ofrepAPI = OfrepAPI(networkingService: service, options: options)
+        _ = try await ofrepAPI.postBulkEvaluateFlags(context: nil)
 
-        let ofrepAPI = OfrepAPI(networkingService: mockService, options: options)
-        do {
-            _ = try await ofrepAPI.postBulkEvaluateFlags(context: nil)
-            XCTFail("Should throw an exception")
-        } catch let error as OpenFeatureError {
-            switch error {
-            case .invalidContextError:
-                break
-            default:
-                XCTFail("Caught an unexpected OpenFeatureError error type: \(error)")
-            }
-        } catch {
-            XCTFail("Caught an unexpected error type: \(error)")
-        }
+        let body = try XCTUnwrap(service.requests.first?.httpBody)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual((json["context"] as? [String: Any])?.count, 0)
     }
 
-    func testShouldThrowTargetingKeyMissingErrorWithNoTargetingKey() async throws {
-        let mockResponse = "{}"
-        let mockService = MockNetworkingService(mockData: mockResponse.data(using: .utf8), mockStatus: 200)
+    func testShouldOmitEmptyTargetingKeyAndLetTheServerDecide() async throws {
+        let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "a") }
+        let ofrepAPI = OfrepAPI(networkingService: service, options: options)
+        let ctx = ImmutableContext(attributes: ["email": .string("john.doe@gofeatureflag.org")])
+        _ = try await ofrepAPI.postBulkEvaluateFlags(context: ctx)
 
-        let ofrepAPI = OfrepAPI(networkingService: mockService, options: options)
-        do {
-            let ctx = ImmutableContext(attributes: ["email": .string("john.doe@gofeatureflag.org")])
-            _ = try await ofrepAPI.postBulkEvaluateFlags(context: ctx)
-            XCTFail("Should throw an exception")
-        } catch let error as OpenFeatureError {
-            switch error {
-            case .targetingKeyMissingError:
-                break
-            default:
-                XCTFail("Caught an unexpected OpenFeatureError error type: \(error)")
-            }
-        } catch {
-            XCTFail("Caught an unexpected error type: \(error)")
-        }
+        let body = try XCTUnwrap(service.requests.first?.httpBody)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let context = try XCTUnwrap(json["context"] as? [String: Any])
+        XCTAssertNil(context["targetingKey"])
+        XCTAssertEqual(context["email"] as? String, "john.doe@gofeatureflag.org")
     }
 
-    func testShouldThrowUnmarshallErrorWithInvalidJson() async throws {
-        let mockResponse = """
-            {
-              "flags": [
-                {
-                  "key": "badge-class",
-                  "value": "",
-                  "reason": "DEFAULT",
-                  "variant": "nocolor"
-                }
-                }
+    func testShouldTreatStatusesOutsideTheSpecAsUnexpected() async throws {
+        for status in [201, 302, 404, 500] {
+            let service = ScriptedNetworkingService { _, _ in .init(status: status, body: "{}") }
+            let ofrepAPI = OfrepAPI(networkingService: service, options: options)
+            do {
+                _ = try await ofrepAPI.postBulkEvaluateFlags(context: defaultEvaluationContext)
+                XCTFail("status \(status) should throw")
+            } catch OfrepError.unexpectedResponseError(let response) {
+                XCTAssertEqual(response.statusCode, status)
+                XCTAssertEqual(OfrepError.unexpectedResponseError(response: response).localizedDescription,
+                               "the OFREP API returned an unexpected HTTP status \(status)")
             }
-        """
-        let mockService = MockNetworkingService(mockData: mockResponse.data(using: .utf8), mockStatus: 200)
-
-        let ofrepAPI = OfrepAPI(networkingService: mockService, options: options)
-        do {
-            _ = try await ofrepAPI.postBulkEvaluateFlags(context: defaultEvaluationContext)
-            XCTFail("Should throw an exception")
-        } catch let error as OfrepError {
-            switch error {
-            case .unmarshallError:
-                break
-            default:
-                XCTFail("Caught an unexpected OpenFeatureError error type: \(error)")
-            }
-        } catch {
-            XCTFail("Caught an unexpected error type: \(error)")
         }
     }
 

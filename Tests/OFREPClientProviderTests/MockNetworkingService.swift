@@ -225,6 +225,16 @@ final class EventRecorder {
         }
     }
 
+    /// Details of every `.error` event received so far.
+    var errorDetails: [ProviderEventDetails?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events.compactMap { event in
+            if case .error(let details) = event { return details }
+            return nil
+        }
+    }
+
     /// Event kinds without details, e.g. ["reconciling", "error", "ready"].
     var kinds: [String] {
         lock.lock()

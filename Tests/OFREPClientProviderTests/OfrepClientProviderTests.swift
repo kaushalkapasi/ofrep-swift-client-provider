@@ -867,6 +867,16 @@ class ProviderTests: XCTestCase {
         XCTAssertEqual(service.requests.count, 1, "the first poll should wait one full interval after initialize")
     }
 
+    // MARK: - Spec & errors
+
+    func testShouldBeReadyWithoutInitialContext() async {
+        let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "anonymous") }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service))
+        XCTAssertEqual(api.getProviderStatus(), .ready)
+        XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).variant, "anonymous")
+    }
+
     func testShouldReturnProviderNotReadyUntilFlagsAreLoaded() async {
         let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "a", delay: 0.5) }
         let provider = makeProvider(service)
@@ -887,5 +897,24 @@ class ProviderTests: XCTestCase {
         await api.setProviderAndWait(provider: makeProvider(service), initialContext: ImmutableContext(targetingKey: "user"))
         XCTAssertEqual(api.getProviderStatus(), .ready)
         XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).errorCode, .flagNotFound)
+    }
+
+    func testShouldEmitReadableErrorMessages() async {
+        let service = ScriptedNetworkingService { key, _ in
+            key == "unauthorized" ? .init(status: 401) : .init(status: 500)
+        }
+        for (key, code, message) in [
+            ("broken", ErrorCode.general, "the OFREP API returned an unexpected HTTP status 500"),
+            ("unauthorized", ErrorCode.providerFatal,
+             "the OFREP API returned 401 Unauthorized, check the provider's credentials"),
+        ] {
+            let api = OpenFeatureAPI()
+            let provider = makeProvider(service)
+            let recorder = EventRecorder(provider.observe())
+            await api.setProviderAndWait(provider: provider, initialContext: ImmutableContext(targetingKey: key))
+            await waitUntil { !recorder.errorDetails.isEmpty }
+            XCTAssertEqual(recorder.errorDetails.first??.errorCode, code)
+            XCTAssertEqual(recorder.errorDetails.first??.message, message)
+        }
     }
 }

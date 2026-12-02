@@ -10,14 +10,9 @@ class OfrepAPI {
         self.options = options
     }
 
-    // swiftlint:disable:next function_body_length cyclomatic_complexity
+    // swiftlint:disable:next cyclomatic_complexity
     func postBulkEvaluateFlags(context: EvaluationContext?,
                                etag: String? = nil) async throws -> (OfrepEvaluationResponse, HTTPURLResponse) {
-        guard let context = context else {
-            throw OpenFeatureError.invalidContextError
-        }
-        try validateContext(context: context)
-
         guard let url = URL(string: options.endpoint) else {
             throw InvalidOptions.invalidEndpoint(message: "endpoint [" + options.endpoint + "] is not valid")
         }
@@ -46,20 +41,19 @@ class OfrepAPI {
             throw OfrepError.httpResponseCastError
         }
 
-        if httpResponse.statusCode == 401 {
-            throw OfrepError.apiUnauthorizedError(response: httpResponse)
-        }
-        if httpResponse.statusCode == 403 {
-            throw OfrepError.forbiddenError(response: httpResponse)
-        }
-        if httpResponse.statusCode == 429 {
-            throw OfrepError.apiTooManyRequestsError(response: httpResponse)
-        }
-        if httpResponse.statusCode > 400 {
-            throw OfrepError.unexpectedResponseError(response: httpResponse)
-        }
-        if httpResponse.statusCode == 304 {
+        switch httpResponse.statusCode {
+        case 200, 400:
+            break // a 400 carries an OFREP bulk error body (errorCode / errorDetails)
+        case 304:
             return (OfrepEvaluationResponse(flags: [], errorCode: nil, errorDetails: nil), httpResponse)
+        case 401:
+            throw OfrepError.apiUnauthorizedError(response: httpResponse)
+        case 403:
+            throw OfrepError.forbiddenError(response: httpResponse)
+        case 429:
+            throw OfrepError.apiTooManyRequestsError(response: httpResponse)
+        default:
+            throw OfrepError.unexpectedResponseError(response: httpResponse)
         }
 
         do {
@@ -67,13 +61,6 @@ class OfrepAPI {
             return (OfrepEvaluationResponse.fromEvaluationResponseDTO(dto: dto), httpResponse)
         } catch {
             throw OfrepError.unmarshallError(error: error)
-        }
-    }
-
-    private func validateContext(context: EvaluationContext) throws {
-        let targetingKey = context.getTargetingKey()
-        if targetingKey.isEmpty {
-            throw OpenFeatureError.targetingKeyMissingError
         }
     }
 }

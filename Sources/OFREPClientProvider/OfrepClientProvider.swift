@@ -63,12 +63,10 @@ public class OfrepClientProvider: FeatureProvider {
                     case .outdated:
                         break // a context change superseded this call and reports its own status
                     }
-                } catch OfrepError.apiUnauthorizedError, OfrepError.forbiddenError {
-                    isFatal = true
-                    self.statusTracker.send(.error(ProviderEventDetails(
-                        message: "the OFREP API rejected the provider's credentials", errorCode: .providerFatal)))
                 } catch {
-                    self.statusTracker.send(.error(Self.eventDetails(for: error)))
+                    let details = Self.eventDetails(for: error)
+                    isFatal = details.errorCode == .providerFatal
+                    self.statusTracker.send(.error(details))
                 }
                 // Poll even after a non-fatal failure so the provider can recover on its own.
                 if !isFatal && self.options.pollInterval > 0 {
@@ -127,8 +125,15 @@ public class OfrepClientProvider: FeatureProvider {
     }
 
     private static func eventDetails(for error: Error) -> ProviderEventDetails {
-        ProviderEventDetails(message: error.localizedDescription,
-                             errorCode: (error as? OpenFeatureError)?.errorCode() ?? .general)
+        switch error {
+        case let error as OpenFeatureError:
+            // OpenFeatureError has no localizedDescription of its own; its description is the readable one.
+            return ProviderEventDetails(message: error.description, errorCode: error.errorCode())
+        case OfrepError.apiUnauthorizedError, OfrepError.forbiddenError:
+            return ProviderEventDetails(message: error.localizedDescription, errorCode: .providerFatal)
+        default:
+            return ProviderEventDetails(message: error.localizedDescription, errorCode: .general)
+        }
     }
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
@@ -305,7 +310,7 @@ public class OfrepClientProvider: FeatureProvider {
         case .invalidContext:
             return .invalidContextError
         default:
-            return .generalError(message: response.errorDetails ?? "")
+            return .generalError(message: response.errorDetails ?? "the OFREP API returned an error")
         }
     }
 

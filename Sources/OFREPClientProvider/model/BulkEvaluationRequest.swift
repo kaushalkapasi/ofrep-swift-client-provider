@@ -13,8 +13,16 @@ struct BulkEvaluationRequest {
         return try JSONSerialization.data(withJSONObject: body)
     }
 
-    static func convertEvaluationContext(context: EvaluationContext) -> BulkEvaluationRequest {
-        var json: [String: Any] = ["targetingKey": context.getTargetingKey()]
+    /// A nil context or empty targeting key is sent as-is: OFREP leaves it to the server to decide
+    /// whether a flag needs one (it answers TARGETING_KEY_MISSING if so).
+    static func convertEvaluationContext(context: EvaluationContext?) -> BulkEvaluationRequest {
+        guard let context = context else {
+            return BulkEvaluationRequest()
+        }
+        var json: [String: Any] = [:]
+        if !context.getTargetingKey().isEmpty {
+            json["targetingKey"] = context.getTargetingKey()
+        }
         for key in context.keySet() {
             if let value = context.getValue(key: key) {
                 json[key] = jsonValue(value)
