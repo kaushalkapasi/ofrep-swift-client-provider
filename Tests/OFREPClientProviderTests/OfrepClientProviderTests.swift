@@ -820,6 +820,38 @@ class ProviderTests: XCTestCase {
         XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).variant, "user-b")
     }
 
+    func testShouldRefetchWhenAppReturnsToForeground() async throws {
+        let service = ScriptedNetworkingService { _, call in
+            ScriptedNetworkingService.flags(variant: call == 0 ? "a" : "b")
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service), initialContext: ImmutableContext(targetingKey: "user"))
+        XCTAssertEqual(service.requests.count, 1, "no timer polling by default")
+
+        NotificationCenter.default.post(name: try XCTUnwrap(OfrepClientProvider.foregroundNotification), object: nil)
+        await waitUntil { api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).variant == "b" }
+        XCTAssertEqual(service.requests.count, 2)
+    }
+
+    func testShouldSkipForegroundRefreshWhileContextChangeIsInFlight() async throws {
+        let service = ScriptedNetworkingService { key, _ in
+            key == "slow" ? ScriptedNetworkingService.flags(variant: key, delay: 0.5)
+                          : ScriptedNetworkingService.flags(variant: key)
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service), initialContext: ImmutableContext(targetingKey: "init"))
+        let recorder = EventRecorder(api.observe().dropFirst().eraseToAnyPublisher())
+
+        api.setEvaluationContext(evaluationContext: ImmutableContext(targetingKey: "slow"))
+        await waitUntil { service.requests.count == 2 }
+        NotificationCenter.default.post(name: try XCTUnwrap(OfrepClientProvider.foregroundNotification), object: nil)
+        await waitUntil { recorder.kinds.count >= 2 }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(service.requests.count, 2, "no duplicate fetch while the context change is in flight")
+        XCTAssertEqual(recorder.kinds, ["reconciling", "contextChanged"])
+    }
+
     func testShouldGoStaleWhenPollingFailsAndRecover() async {
         let service = ScriptedNetworkingService { _, call in
             switch call {
