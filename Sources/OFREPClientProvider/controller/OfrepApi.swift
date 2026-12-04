@@ -19,14 +19,14 @@ class OfrepAPI {
         let ofrepURL = url.appendingPathComponent("ofrep/v1/evaluate/flags")
         var request = URLRequest(url: ofrepURL)
         request.httpMethod = "POST"
+        request.timeoutInterval = options.timeout
         request.httpBody = try BulkEvaluationRequest.convertEvaluationContext(context: context).asJSONData()
         request.setValue(
             "application/json",
             forHTTPHeaderField: "Content-Type"
         )
 
-        // adding headers from options
-        if let headers = self.options.headers {
+        if let headers = options.headers {
             for (key, value) in headers {
                 request.setValue(value, forHTTPHeaderField: key)
             }

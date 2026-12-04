@@ -268,6 +268,18 @@ class OfrepApiTests: XCTestCase {
         }
     }
 
+    func testShouldApplyTimeoutToRequest() async throws {
+        let mockService = MockNetworkingService(mockStatus: 200)
+        _ = try? await OfrepAPI(networkingService: mockService, options: options)
+            .postBulkEvaluateFlags(context: defaultEvaluationContext)
+        XCTAssertEqual(mockService.lastRequest?.timeoutInterval, 10)
+
+        let custom = OfrepProviderOptions(endpoint: "http://localhost:1031/", timeout: 2.5)
+        _ = try? await OfrepAPI(networkingService: mockService, options: custom)
+            .postBulkEvaluateFlags(context: defaultEvaluationContext)
+        XCTAssertEqual(mockService.lastRequest?.timeoutInterval, 2.5)
+    }
+
     func testShouldETagShouldNotMatch() async throws {
         let mockResponse = """
         {
