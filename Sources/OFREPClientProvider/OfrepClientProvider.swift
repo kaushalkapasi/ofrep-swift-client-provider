@@ -1,6 +1,13 @@
 import OpenFeature
 import Foundation
 import Combine
+#if os(iOS) || os(tvOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#elseif os(watchOS)
+import WatchKit
+#endif
 
 struct Metadata: ProviderMetadata {
     var name: String? = "OFREP Swift Client provider"
@@ -24,6 +31,22 @@ public class OfrepClientProvider: FeatureProvider {
     private var apiRetryAfter: Date?
     private var timer: DispatchSourceTimer?
     private var pollInFlight = false
+    /// Number of initialize / context-change fetches still running; polls are skipped while any is.
+    private var lifecycleFetches = 0
+    private var foregroundObserver: NSObjectProtocol?
+
+    /// Posted when the app returns to the foreground; triggers a re-fetch of the flags.
+    static var foregroundNotification: Notification.Name? {
+        #if os(iOS) || os(tvOS)
+        return UIApplication.willEnterForegroundNotification
+        #elseif os(macOS)
+        return NSApplication.didBecomeActiveNotification
+        #elseif os(watchOS)
+        return WKExtension.applicationWillEnterForegroundNotification
+        #else
+        return nil
+        #endif
+    }
 
     public init(options: OfrepProviderOptions) {
         self.options = options
@@ -41,6 +64,9 @@ public class OfrepClientProvider: FeatureProvider {
 
     deinit {
         timer?.cancel()
+        if let observer = foregroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     public func initialize(initialContext: (any EvaluationContext)?) -> Future<Void, Never> {
@@ -64,9 +90,13 @@ public class OfrepClientProvider: FeatureProvider {
                     isFatal = details.errorCode == .providerFatal
                     self.statusTracker.send(.error(details))
                 }
-                // Poll even after a non-fatal failure so the provider can recover on its own.
-                if !isFatal && self.options.pollInterval > 0 {
-                    self.startPolling(pollInterval: self.options.pollInterval)
+                self.endContext()
+                // Keep refreshing even after a non-fatal failure so the provider can recover on its own.
+                if !isFatal {
+                    self.observeForeground()
+                    if self.options.pollInterval > 0 {
+                        self.startPolling(pollInterval: self.options.pollInterval)
+                    }
                 }
                 promise(.success(()))
             }
@@ -82,6 +112,7 @@ public class OfrepClientProvider: FeatureProvider {
                 if let event = await self.reconcile(context: newContext, generation: generation) {
                     self.statusTracker.send(event)
                 }
+                self.endContext()
                 promise(.success(()))
             }
         }
@@ -116,8 +147,13 @@ public class OfrepClientProvider: FeatureProvider {
         locked {
             evaluationContext = context
             generation += 1
+            lifecycleFetches += 1
             return generation
         }
+    }
+
+    private func endContext() {
+        locked { lifecycleFetches -= 1 }
     }
 
     private static func eventDetails(for error: Error) -> ProviderEventDetails {
@@ -320,10 +356,30 @@ public class OfrepClientProvider: FeatureProvider {
         newTimer.resume()
     }
 
+    private func observeForeground() {
+        guard let name = Self.foregroundNotification else { return }
+        guard locked({ foregroundObserver == nil }) else { return }
+        // Registered outside the lock; if a concurrent call won the race, drop this one.
+        let observer = NotificationCenter.default.addObserver(
+            forName: name, object: nil, queue: nil) { [weak self] _ in
+            guard let self = self else { return }
+            Task { await self.poll() }
+        }
+        let isDuplicate = locked { () -> Bool in
+            guard foregroundObserver == nil else { return true }
+            foregroundObserver = observer
+            return false
+        }
+        if isDuplicate {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
     private func poll() async {
         // Skip the tick if the previous poll is still running, so results can't land out of order.
         let snapshot = locked { () -> (context: EvaluationContext?, generation: Int)? in
-            guard !pollInFlight else { return nil }
+            // If there is already an in-flight initialize / context change, return and do not refetch/poll.
+            guard !pollInFlight, lifecycleFetches == 0 else { return nil }
             pollInFlight = true
             return (evaluationContext, generation)
         }
