@@ -899,6 +899,40 @@ class ProviderTests: XCTestCase {
         XCTAssertEqual(service.requests.count, 1, "the first poll should wait one full interval after initialize")
     }
 
+    func testShouldNotGoStaleWhenSupersededPollFails() async {
+        let service = ScriptedNetworkingService { key, call in
+            if call == 1 { return .init(status: 500, delay: 0.5) } // the first poll, still in flight at the context change
+            return ScriptedNetworkingService.flags(variant: key)
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service, pollInterval: 0.3),
+                                     initialContext: ImmutableContext(targetingKey: "a"))
+        let recorder = EventRecorder(api.observe().dropFirst().eraseToAnyPublisher())
+
+        await waitUntil { service.requests.count == 2 }
+        await api.setEvaluationContextAndWait(evaluationContext: ImmutableContext(targetingKey: "b"))
+        try? await Task.sleep(nanoseconds: 600_000_000) // let the slow poll fail
+
+        XCTAssertFalse(recorder.kinds.contains("stale"), "a superseded poll's error must not mark the new context stale")
+        XCTAssertEqual(api.getProviderStatus(), .ready)
+    }
+
+    func testShouldStopPollingWhenProviderIsReplaced() async {
+        let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "a") }
+        let provider = makeProvider(service, pollInterval: 0.3)
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: provider, initialContext: ImmutableContext(targetingKey: "user"))
+        await waitUntil { service.requests.count >= 2 }
+
+        let other = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "b") }
+        await api.setProviderAndWait(provider: makeProvider(other))
+        await waitUntil { provider.status == .notReady }
+        let countAtShutdown = service.requests.count
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+
+        XCTAssertEqual(service.requests.count, countAtShutdown, "the replaced provider must stop polling")
+    }
+
     // MARK: - Spec & errors
 
     func testShouldBeReadyWithoutInitialContext() async {

@@ -34,6 +34,8 @@ public class OfrepClientProvider: FeatureProvider {
     /// Number of initialize / context-change fetches still running; polls are skipped while any is.
     private var lifecycleFetches = 0
     private var foregroundObserver: NSObjectProtocol?
+    /// Incremented by `shutdown`; an `initialize` started in an older session must not start polling or report status.
+    private var session = 0
 
     /// Posted when the app returns to the foreground; triggers a re-fetch of the flags.
     static var foregroundNotification: Notification.Name? {
@@ -73,6 +75,7 @@ public class OfrepClientProvider: FeatureProvider {
         Future { promise in
             // Claim the generation synchronously: the SDK serializes lifecycle calls, but not the Tasks they start.
             let generation = self.beginContext(initialContext)
+            let session = self.locked { self.session }
             Task {
                 var isFatal = false
                 do {
@@ -83,7 +86,7 @@ public class OfrepClientProvider: FeatureProvider {
                         self.statusTracker.send(.error(ProviderEventDetails(
                             message: "rate limited by the OFREP API", errorCode: .general)))
                     case .outdated:
-                        break // a context change superseded this call and reports its own status
+                        break // a context change or shutdown superseded this call
                     }
                 } catch {
                     let details = Self.eventDetails(for: error)
@@ -93,13 +96,37 @@ public class OfrepClientProvider: FeatureProvider {
                 self.endContext()
                 // Keep refreshing even after a non-fatal failure so the provider can recover on its own.
                 if !isFatal {
-                    self.observeForeground()
+                    self.observeForeground(session: session)
                     if self.options.pollInterval > 0 {
-                        self.startPolling(pollInterval: self.options.pollInterval)
+                        self.startPolling(pollInterval: self.options.pollInterval, session: session)
                     }
                 }
                 promise(.success(()))
             }
+        }
+    }
+
+    /// Called by the SDK when this provider is replaced or the API is shut down.
+    public func shutdown() -> Future<Void, Never> {
+        Future { promise in
+            let (timer, observer) = self.locked { () -> (DispatchSourceTimer?, NSObjectProtocol?) in
+                defer {
+                    self.timer = nil
+                    self.foregroundObserver = nil
+                }
+                self.session += 1
+                self.generation += 1 // results of fetches still in flight are dropped as outdated
+                self.evaluationContext = nil
+                self.inMemoryCache = nil
+                self.etag = nil
+                return (self.timer, self.foregroundObserver)
+            }
+            timer?.cancel()
+            if let observer = observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            self.statusTracker.reset()
+            promise(.success(()))
         }
     }
 
@@ -268,10 +295,23 @@ public class OfrepClientProvider: FeatureProvider {
         return flagCached
     }
 
+    /// Every outcome for a superseded generation (context change or shutdown) is `.outdated`, errors included,
+    /// so no caller reports a status for a context that is no longer current.
     private func evaluateFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
-        let (retryAfter, currentETag) = locked {
-            (apiRetryAfter, generation == self.generation ? etag : nil)
+        do {
+            return try await fetchFlags(context: context, generation: generation)
+        } catch {
+            guard locked({ generation == self.generation }) else { return .outdated }
+            throw error
         }
+    }
+
+    private func fetchFlags(context: EvaluationContext?, generation: Int) async throws -> BulkEvaluationStatus {
+        let (retryAfter, isCurrent, currentETag) = locked { () -> (Date?, Bool, String?) in
+            let isCurrent = generation == self.generation
+            return (apiRetryAfter, isCurrent, isCurrent ? etag : nil)
+        }
+        guard isCurrent else { return .outdated }
         if let retryAfter = retryAfter, retryAfter > Date() {
             return .rateLimited // don't call the API before the Retry-After date of a previous 429
         }
@@ -340,37 +380,39 @@ public class OfrepClientProvider: FeatureProvider {
         return dateFormatter.date(from: retryAfterValue)
     }
 
-    private func startPolling(pollInterval: TimeInterval) {
-        let newTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
-        // The first tick is one interval out: the flags were just fetched.
-        newTimer.schedule(deadline: .now() + pollInterval, repeating: pollInterval, leeway: .milliseconds(100))
-        newTimer.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            Task { await self.poll() }
-        }
+    private func startPolling(pollInterval: TimeInterval, session: Int) {
+        // Created and resumed under the lock: a shutdown can't slip in between, and a suspended source must never be released.
         let previous = locked { () -> DispatchSourceTimer? in
+            guard session == self.session else { return nil }
+            let newTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+            // The first tick is one interval out: the flags were just fetched.
+            newTimer.schedule(deadline: .now() + pollInterval, repeating: pollInterval, leeway: .milliseconds(100))
+            newTimer.setEventHandler { [weak self] in
+                guard let self = self else { return }
+                Task { await self.poll() }
+            }
+            newTimer.resume()
             defer { timer = newTimer }
             return timer
         }
         previous?.cancel()
-        newTimer.resume()
     }
 
-    private func observeForeground() {
+    private func observeForeground(session: Int) {
         guard let name = Self.foregroundNotification else { return }
         guard locked({ foregroundObserver == nil }) else { return }
-        // Registered outside the lock; if a concurrent call won the race, drop this one.
+        // Registered outside the lock; if a concurrent call won the race or shutdown ran, drop this one.
         let observer = NotificationCenter.default.addObserver(
             forName: name, object: nil, queue: nil) { [weak self] _ in
             guard let self = self else { return }
             Task { await self.poll() }
         }
-        let isDuplicate = locked { () -> Bool in
-            guard foregroundObserver == nil else { return true }
+        let isRejected = locked { () -> Bool in
+            guard foregroundObserver == nil, session == self.session else { return true }
             foregroundObserver = observer
             return false
         }
-        if isDuplicate {
+        if isRejected {
             NotificationCenter.default.removeObserver(observer)
         }
     }
