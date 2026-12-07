@@ -435,14 +435,20 @@ public class OfrepClientProvider: FeatureProvider {
                 statusTracker.send(.configurationChanged(nil))
             case .successNoChanges:
                 recoverIfNeeded()
-            case .rateLimited, .outdated:
+            case .rateLimited:
+                markStaleIfReady()
+            case .outdated:
                 break
             }
         } catch {
-            // Cached flags are still served, they may just be out of date.
-            if status == .ready {
-                statusTracker.send(.stale(nil))
-            }
+            markStaleIfReady()
+        }
+    }
+
+    /// Cached flags are still served while a refresh can't happen; they may just be out of date.
+    private func markStaleIfReady() {
+        if status == .ready {
+            statusTracker.send(.stale(nil))
         }
     }
 

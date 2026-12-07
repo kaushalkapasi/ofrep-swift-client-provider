@@ -917,6 +917,25 @@ class ProviderTests: XCTestCase {
         XCTAssertEqual(api.getProviderStatus(), .ready)
     }
 
+    func testShouldGoStaleWhilePollingIsRateLimited() async {
+        let service = ScriptedNetworkingService { key, call in
+            // The first poll gets a 429 but is superseded by the context change, so only Retry-After survives it.
+            if call == 1 { return .init(status: 429, headers: ["Retry-After": "5"], delay: 0.5) }
+            return ScriptedNetworkingService.flags(variant: key)
+        }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(service, pollInterval: 0.3),
+                                     initialContext: ImmutableContext(targetingKey: "a"))
+
+        await waitUntil { service.requests.count == 2 }
+        await api.setEvaluationContextAndWait(evaluationContext: ImmutableContext(targetingKey: "b"))
+        XCTAssertEqual(api.getProviderStatus(), .ready)
+
+        await waitUntil { api.getProviderStatus() == .stale }
+        XCTAssertEqual(api.getProviderStatus(), .stale, "polls skipped for Retry-After should mark the flags stale")
+        XCTAssertEqual(api.getClient().getBooleanDetails(key: "my-flag", defaultValue: false).variant, "b")
+    }
+
     func testShouldStopPollingWhenProviderIsReplaced() async {
         let service = ScriptedNetworkingService { _, _ in ScriptedNetworkingService.flags(variant: "a") }
         let provider = makeProvider(service, pollInterval: 0.3)
