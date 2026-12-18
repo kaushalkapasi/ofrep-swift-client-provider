@@ -18,6 +18,7 @@ public class OfrepClientProvider: FeatureProvider {
     let options: OfrepProviderOptions
     private let ofrepAPI: OfrepAPI
     let sseManager: SseManager
+    private let store: EvaluationStore
 
     // All mutable state below is guarded by `lock`: polling, lifecycle calls and
     // flag evaluations run on different threads.
@@ -29,6 +30,7 @@ public class OfrepClientProvider: FeatureProvider {
     var inMemoryCache: [String: OfrepEvaluationResponseFlag]?
     /// ETag of the response `inMemoryCache` was built from; always updated together with it.
     private var etag: String?
+    var servingPersisted = false
     private var apiRetryAfter: Date?
     private var timer: DispatchSourceTimer?
     /// True while a background refresh (poll, foreground, SSE) is fetching.
@@ -69,6 +71,7 @@ public class OfrepClientProvider: FeatureProvider {
     public init(options: OfrepProviderOptions) {
         self.options = options
         self.ofrepAPI = OfrepAPI(networkingService: options.networkService ?? URLSession.shared, options: options)
+        self.store = EvaluationStore(storage: options.cacheStorage, ttl: options.cacheTTL)
         self.sseManager = SseManager(factory: options.sseStreamFactory, parser: options.sseEventParser)
         sseManager.onRefetch = { [weak self] metadata in
             self?.scheduleSseRefresh(metadata)
@@ -99,6 +102,11 @@ public class OfrepClientProvider: FeatureProvider {
                 return self.session
             }
             Task {
+                // Persisted flags are readable right away as STALE; READY waits for the network to confirm them.
+                if self.restorePersisted(context: initialContext, generation: generation) {
+                    self.statusTracker.send(.stale(nil))
+                }
+
                 var isFatal = false
                 do {
                     switch try await self.evaluateFlags(context: initialContext, generation: generation) {
@@ -112,6 +120,7 @@ public class OfrepClientProvider: FeatureProvider {
                         break // a context change or shutdown superseded this call
                     }
                 } catch {
+                    // Persisted flags stay readable; the status tells the application they are unconfirmed.
                     let details = Self.eventDetails(for: error)
                     isFatal = details.errorCode == .providerFatal
                     self.statusTracker.send(.error(details))
@@ -144,6 +153,7 @@ public class OfrepClientProvider: FeatureProvider {
                 self.evaluationContext = nil
                 self.inMemoryCache = nil
                 self.etag = nil
+                self.servingPersisted = false
                 self.resetEventStreamState()
                 return (self.timer, [self.foregroundObserver, self.backgroundObserver])
             }
@@ -159,6 +169,15 @@ public class OfrepClientProvider: FeatureProvider {
         Future { promise in
             let generation = self.beginContext(newContext)
             self.sseManager.close()
+            // Another cache key means other flags: drop the previous ones, in memory and in storage, right away.
+            if self.options.cacheKeyHash(for: oldContext) != self.options.cacheKeyHash(for: newContext) {
+                self.store.remove()
+                self.locked {
+                    self.inMemoryCache = nil
+                    self.etag = nil
+                    self.servingPersisted = false
+                }
+            }
             self.statusTracker.send(.reconciling(nil))
             Task {
                 if let event = await self.reconcile(context: newContext, generation: generation) {
@@ -192,9 +211,26 @@ public class OfrepClientProvider: FeatureProvider {
             inMemoryCache = nil
             etag = nil
             eventStreams = nil
+            servingPersisted = false
             return true
         }
         return isCurrent ? .error(failure) : nil
+    }
+
+    private func restorePersisted(context: EvaluationContext?, generation: Int) -> Bool {
+        guard let entry = store.load(key: options.cacheKeyHash(for: context)) else {
+            return false
+        }
+        let response = OfrepEvaluationResponse.fromEvaluationResponseDTO(dto: entry.data)
+        let flags = response.flagsByKey
+        return locked {
+            guard generation == self.generation else { return false }
+            inMemoryCache = flags
+            etag = entry.etag
+            eventStreams = response.eventStreams
+            servingPersisted = true
+            return true
+        }
     }
 
     private func beginContext(_ context: EvaluationContext?) -> Int {
@@ -258,21 +294,32 @@ public class OfrepClientProvider: FeatureProvider {
         let (evaluationResponse, httpResponse) = result
 
         if httpResponse.statusCode == 304 {
-            return locked { generation == self.generation } ? .successNoChanges : .outdated
+            return locked {
+                guard generation == self.generation else { return .outdated }
+                // The server confirmed the persisted flags: reasons switch from CACHED back to the server's.
+                defer { servingPersisted = false }
+                return servingPersisted ? .successWithChanges : .successNoChanges
+            }
         }
         if evaluationResponse.isError() {
             throw Self.bulkError(for: evaluationResponse)
         }
 
-        let newCache = Dictionary(
-            evaluationResponse.flags.compactMap { flag in flag.key.map { ($0, flag) } },
-            uniquingKeysWith: { _, last in last })
+        let newCache = evaluationResponse.flagsByKey
         let newETag = httpResponse.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : $0 }
+        let cacheKey = options.cacheKeyHash(for: context)
         return locked {
             guard generation == self.generation else { return .outdated }
+            // Written under the lock so an older generation can never overwrite a newer entry.
+            if let dto = evaluationResponse.dto {
+                store.save(PersistedEvaluation(
+                    cacheKeyHash: cacheKey, etag: newETag, writtenAt: Date(), data: dto))
+            }
             etag = newETag
             eventStreams = evaluationResponse.eventStreams
-            guard newCache != inMemoryCache else { return .successNoChanges }
+            let wasPersisted = servingPersisted
+            servingPersisted = false
+            guard wasPersisted || newCache != inMemoryCache else { return .successNoChanges }
             inMemoryCache = newCache
             return .successWithChanges
         }
@@ -340,4 +387,5 @@ extension OfrepClientProvider {
             statusTracker.send(.ready(nil))
         }
     }
+
 }

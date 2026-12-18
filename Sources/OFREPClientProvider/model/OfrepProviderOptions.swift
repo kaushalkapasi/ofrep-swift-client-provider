@@ -12,6 +12,11 @@ public struct OfrepProviderOptions {
     public var inactivityDelay: TimeInterval?
     /// Turns raw SSE messages into OFREP events. Replace it when the SSE service wraps the OFREP payload.
     public var sseEventParser: SseEventParser
+    /// In memory by default: nothing survives a restart unless the app supplies persistent storage.
+    public var cacheStorage: CacheStorage
+    public var cacheTTL: TimeInterval
+    /// Default key: the endpoint, the `Authorization` header and the targeting key.
+    public var cacheKeyGenerator: ((CacheKeyInput) -> String)?
 
     var sseStreamFactory: SseStreamFactory = EventSourceStreamFactory()
     /// Window in which SSE refetch events are merged into one request.
@@ -24,7 +29,10 @@ public struct OfrepProviderOptions {
         timeout: TimeInterval = 10,
         networkService: NetworkingService? = URLSession.shared,
         inactivityDelay: TimeInterval? = nil,
-        sseEventParser: SseEventParser = DefaultSseEventParser()) {
+        sseEventParser: SseEventParser = DefaultSseEventParser(),
+        cacheStorage: CacheStorage = InMemoryCacheStorage(),
+        cacheTTL: TimeInterval = 30 * 24 * 60 * 60,
+        cacheKeyGenerator: ((CacheKeyInput) -> String)? = nil) {
         self.endpoint = endpoint
         self.pollInterval = pollInterval
         self.headers = headers
@@ -32,5 +40,8 @@ public struct OfrepProviderOptions {
         self.networkService = networkService
         self.inactivityDelay = inactivityDelay
         self.sseEventParser = sseEventParser
+        self.cacheStorage = cacheStorage
+        self.cacheTTL = cacheTTL
+        self.cacheKeyGenerator = cacheKeyGenerator
     }
 }

@@ -62,6 +62,30 @@ If you prefer to wait until the fetch is done you can use the `async/await` comp
 await OpenFeatureAPI.shared.setProviderAndWait(provider: provider, initialContext: evaluationContext)
 ```
 
+### Local cache
+
+The provider keeps its last successful evaluation in a `CacheStorage`. When it starts with a matching stored evaluation, it emits `STALE` right away and serves those flags with reason `CACHED`, then emits `READY` once the network confirms them (`ERROR` if that fails, with the cached flags still readable). Wait for `READY` for confirmed values, or accept `STALE` for cached ones.
+
+If the cache key changes on a context change, the previous flags are dropped right away. By default the key is a hash of the endpoint, the `Authorization` header and the `targetingKey`; `cacheKeyGenerator` can change it.
+
+The default storage, `InMemoryCacheStorage`, does not survive an app restart. To keep flags across launches, implement `CacheStorage`:
+
+```swift
+final class DefaultsCacheStorage: CacheStorage {
+    private let key = "my.app.ofrep.flags"
+    func load() -> Data? { UserDefaults.standard.data(forKey: key) }
+    func save(_ data: Data) { UserDefaults.standard.set(data, forKey: key) }
+    func remove() { UserDefaults.standard.removeObject(forKey: key) }
+}
+
+let options = OfrepProviderOptions(
+    endpoint: "https://your_domain.io",
+    cacheStorage: DefaultsCacheStorage(),
+    cacheTTL: 7 * 24 * 60 * 60)  // seconds; default 30 days
+```
+
+Flag values are stored as unencrypted JSON; use encrypted storage if they are sensitive.
+
 ### Update the Evaluation Context
 
 During the usage of your application it may appears that the `EvaluationContext` should be updated. For example if a not logged in user, authentify himself you will probably have to update the evaluation context.
