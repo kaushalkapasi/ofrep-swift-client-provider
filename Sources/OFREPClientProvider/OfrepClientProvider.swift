@@ -264,7 +264,7 @@ public class OfrepClientProvider: FeatureProvider {
             result = try await ofrepAPI.postBulkEvaluateFlags(
                 context: context, etag: currentETag, sseMetadata: sseMetadata)
         } catch OfrepError.apiTooManyRequestsError(let response) {
-            locked { apiRetryAfter = Self.getRetryAfterDate(from: response) }
+            locked { apiRetryAfter = response.retryAfterDate }
             throw OfrepError.apiTooManyRequestsError(response: response)
         }
         let (evaluationResponse, httpResponse) = result
@@ -308,26 +308,6 @@ extension OfrepClientProvider {
         default:
             return .generalError(message: response.errorDetails ?? "the OFREP API returned an error")
         }
-    }
-
-    static func getRetryAfterDate(from response: HTTPURLResponse) -> Date? {
-        // value(forHTTPHeaderField:) is case-insensitive; HTTP/2 servers send `retry-after`.
-        guard let retryAfterValue = response.value(forHTTPHeaderField: "Retry-After") else {
-            return nil
-        }
-
-        // Try to parse Retry-After as an interval in seconds
-        if let retryAfterInterval = TimeInterval(retryAfterValue) {
-            return Date().addingTimeInterval(retryAfterInterval)
-        }
-
-        // Try to parse Retry-After as an HTTP-date
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "E, dd MMM yyyy HH:mm:ss z"  // Common HTTP-date format
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-
-        return dateFormatter.date(from: retryAfterValue)
     }
 
     private func startPolling(pollInterval: TimeInterval, session: Int) {
