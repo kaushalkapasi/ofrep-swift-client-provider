@@ -126,6 +126,24 @@ class LocalCacheTests: XCTestCase {
         XCTAssertNotNil(stored(for: context), "a provider for another key must not delete this entry")
     }
 
+    func testDisabledCacheNeitherReadsNorWritesStorage() async {
+        await seedCache()
+        let provider = OfrepClientProvider(options: OfrepProviderOptions(
+            endpoint: "http://localhost:1031/", networkService: ScriptedNetworkingService { _, _ in Reply(status: 500) },
+            cacheEnabled: false, cacheStorage: storage))
+        await OpenFeatureAPI().setProviderAndWait(provider: provider, initialContext: context)
+        XCTAssertThrowsError(try evaluate(provider), "the seeded entry must not be read")
+
+        let writer = OfrepClientProvider(options: OfrepProviderOptions(
+            endpoint: "http://localhost:1031/", networkService: ScriptedNetworkingService { _, _ in Self.reply("fresh") },
+            cacheEnabled: false, cacheStorage: storage))
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: writer, initialContext: context)
+        await api.setEvaluationContextAndWait(evaluationContext: ImmutableContext(targetingKey: "user-2"))
+        XCTAssertNotNil(stored(for: context), "the seeded entry must be neither overwritten nor removed")
+        XCTAssertNil(stored(for: ImmutableContext(targetingKey: "user-2")))
+    }
+
     func testExpiredEntryIsNotServed() async {
         await seedCache()
         let provider = makeProvider(ScriptedNetworkingService { _, _ in Reply(status: 500) }, ttl: -1)

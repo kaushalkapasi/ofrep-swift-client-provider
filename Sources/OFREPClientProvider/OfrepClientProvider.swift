@@ -18,7 +18,8 @@ public class OfrepClientProvider: FeatureProvider {
     let options: OfrepProviderOptions
     private let ofrepAPI: OfrepAPI
     let sseManager: SseManager
-    private let store: EvaluationStore
+    /// nil when the cache is disabled.
+    private let store: EvaluationStore?
     /// Every storage call runs here, in order and never under `lock`: user storage may be slow or call back in.
     /// Shared, so providers on one backend see each other's writes in order.
     // ponytail: one queue for all providers; per-storage queues if a slow backend ever blocks another provider.
@@ -75,7 +76,7 @@ public class OfrepClientProvider: FeatureProvider {
     public init(options: OfrepProviderOptions) {
         self.options = options
         self.ofrepAPI = OfrepAPI(networkingService: options.networkService ?? URLSession.shared, options: options)
-        self.store = EvaluationStore(storage: options.cacheStorage, ttl: options.cacheTTL)
+        self.store = options.cacheEnabled ? EvaluationStore(storage: options.cacheStorage, ttl: options.cacheTTL) : nil
         self.sseManager = SseManager(factory: options.sseStreamFactory, parser: options.sseEventParser)
         sseManager.onRefetch = { [weak self] metadata in
             self?.scheduleSseRefresh(metadata)
@@ -177,7 +178,7 @@ public class OfrepClientProvider: FeatureProvider {
             let oldKey = self.options.cacheKeyHash(for: oldContext)
             if oldKey != self.options.cacheKeyHash(for: newContext) {
                 // Queued after the generation bump: any earlier save for the old key runs first, later ones are skipped.
-                Self.storageQueue.async { self.store.remove(key: oldKey) }
+                if let store = self.store { Self.storageQueue.async { store.remove(key: oldKey) } }
                 self.locked {
                     self.inMemoryCache = nil
                     self.etag = nil
@@ -224,6 +225,7 @@ public class OfrepClientProvider: FeatureProvider {
     }
 
     private func restorePersisted(context: EvaluationContext?, generation: Int) -> Bool {
+        guard let store = store else { return false }
         let key = options.cacheKeyHash(for: context)
         guard let entry = Self.storageQueue.sync(execute: { store.load(key: key) }) else {
             return false
@@ -315,12 +317,12 @@ public class OfrepClientProvider: FeatureProvider {
         let newCache = evaluationResponse.flagsByKey
         let newETag = httpResponse.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : $0 }
         let cacheKey = options.cacheKeyHash(for: context)
-        if let dto = evaluationResponse.dto {
+        if let store = store, let dto = evaluationResponse.dto {
             let entry = PersistedEvaluation(cacheKeyHash: cacheKey, etag: newETag, writtenAt: Date(), data: dto)
             Self.storageQueue.async {
                 // Checked on the queue, so an older generation never overwrites or outlives a newer context's entry.
                 guard self.locked({ generation == self.generation }) else { return }
-                self.store.save(entry)
+                store.save(entry)
             }
         }
         return locked {

@@ -84,6 +84,8 @@ let options = OfrepProviderOptions(
     cacheTTL: 7 * 24 * 60 * 60)  // seconds; default 30 days
 ```
 
+To turn the cache off, pass `cacheEnabled: false`; flags are then kept in memory only for the current context.
+
 Flag values are stored as unencrypted JSON; use encrypted storage if they are sensitive.
 
 ### Update the Evaluation Context

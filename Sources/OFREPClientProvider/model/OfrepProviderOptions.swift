@@ -12,6 +12,8 @@ public struct OfrepProviderOptions {
     public var inactivityDelay: TimeInterval?
     /// Turns raw SSE messages into OFREP events. Replace it when the SSE service wraps the OFREP payload.
     public var sseEventParser: SseEventParser
+    /// On by default. When false, `cacheStorage` is never read, written or cleared.
+    public var cacheEnabled: Bool
     /// In memory by default: nothing survives a restart unless the app supplies persistent storage.
     public var cacheStorage: CacheStorage
     public var cacheTTL: TimeInterval
@@ -30,6 +32,7 @@ public struct OfrepProviderOptions {
         networkService: NetworkingService? = URLSession.shared,
         inactivityDelay: TimeInterval? = nil,
         sseEventParser: SseEventParser = DefaultSseEventParser(),
+        cacheEnabled: Bool = true,
         cacheStorage: CacheStorage = InMemoryCacheStorage(),
         cacheTTL: TimeInterval = 30 * 24 * 60 * 60,
         cacheKeyGenerator: @escaping (CacheKeyInput) -> String = OfrepProviderOptions.defaultCacheKey) {
@@ -40,6 +43,7 @@ public struct OfrepProviderOptions {
         self.networkService = networkService
         self.inactivityDelay = inactivityDelay
         self.sseEventParser = sseEventParser
+        self.cacheEnabled = cacheEnabled
         self.cacheStorage = cacheStorage
         self.cacheTTL = cacheTTL
         self.cacheKeyGenerator = cacheKeyGenerator
