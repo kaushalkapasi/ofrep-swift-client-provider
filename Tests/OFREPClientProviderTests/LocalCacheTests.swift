@@ -208,6 +208,17 @@ class LocalCacheTests: XCTestCase {
         XCTAssertNil(network.requests.last?.value(forHTTPHeaderField: "If-None-Match"))
     }
 
+    func testCacheKeyUsesKnownAuthHeadersInAnyOrderOrCase() {
+        func key(_ headers: [String: String]) -> String {
+            OfrepProviderOptions(endpoint: "http://localhost:1031/", headers: headers).cacheKeyHash(for: context)
+        }
+        let base = key(["Authorization": "Bearer t", "X-API-Key": "k", "Accept": "json"])
+        XCTAssertEqual(base, key(["x-api-key": "k", "authorization": "Bearer t"]), "case, order and other headers don't matter")
+        XCTAssertNotEqual(base, key(["Authorization": "Bearer t", "X-API-Key": "other"]))
+        XCTAssertNotEqual(key([:]), key(["x-access-token": "t"]))
+        XCTAssertEqual(OfrepProviderOptions.deriveAuthCredential(nil), "[]")
+    }
+
     func testDefaultCacheKeyIsInjective() {
         func key(_ url: String, _ auth: String?, _ targetingKey: String?) -> String {
             OfrepProviderOptions.defaultCacheKey(

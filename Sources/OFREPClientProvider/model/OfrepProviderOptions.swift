@@ -17,7 +17,7 @@ public struct OfrepProviderOptions {
     /// In memory by default: nothing survives a restart unless the app supplies persistent storage.
     public var cacheStorage: CacheStorage
     public var cacheTTL: TimeInterval
-    /// Defaults to `defaultCacheKey`: the endpoint, the `Authorization` header and the targeting key.
+    /// Defaults to `defaultCacheKey`: the endpoint, the auth headers and the targeting key.
     public var cacheKeyGenerator: (CacheKeyInput) -> String
 
     var sseStreamFactory: SseStreamFactory = EventSourceStreamFactory()

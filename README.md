@@ -66,7 +66,7 @@ await OpenFeatureAPI.shared.setProviderAndWait(provider: provider, initialContex
 
 The provider keeps its last successful evaluation in a `CacheStorage`. When it starts with a matching stored evaluation, it emits `STALE` right away and serves those flags with reason `CACHED`, then emits `READY` once the network confirms them (`ERROR` if that fails, with the cached flags still readable). Wait for `READY` for confirmed values, or accept `STALE` for cached ones.
 
-If the cache key changes on a context change, the previous flags are dropped right away. By default the key is a hash of the endpoint, the `Authorization` header and the `targetingKey`; `cacheKeyGenerator` (default `OfrepProviderOptions.defaultCacheKey`) can change it, for example by appending context attributes to `defaultCacheKey(input)`.
+If the cache key changes on a context change, the previous flags are dropped right away. By default the key is a hash of the endpoint, the auth headers (`Authorization`, `api-key`, `x-api-key`, `x-auth-token`, `x-access-token`) and the `targetingKey`; `cacheKeyGenerator` (default `OfrepProviderOptions.defaultCacheKey`) can change it, for example by appending context attributes to `defaultCacheKey(input)`.
 
 The default storage, `InMemoryCacheStorage`, does not survive an app restart. To keep flags across launches, implement `CacheStorage`. Each entry has its own `key` (a hex hash of the cache key), so several providers can share one storage. Calls never run while the provider holds its lock:
 
