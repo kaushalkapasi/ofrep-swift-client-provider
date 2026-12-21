@@ -32,6 +32,13 @@ class LocalCacheTests: XCTestCase {
         await OpenFeatureAPI().setProviderAndWait(provider: provider, initialContext: context)
     }
 
+    /// The stored bytes for a context, after every queued storage call has run.
+    private func stored(for context: EvaluationContext) -> Data? {
+        OfrepClientProvider.storageQueue.sync {}
+        let key = OfrepProviderOptions(endpoint: "http://localhost:1031/").cacheKeyHash(for: context)
+        return storage.load(key: key)
+    }
+
     private func evaluate(_ provider: OfrepClientProvider) throws -> ProviderEvaluation<Bool> {
         try provider.getBooleanEvaluation(key: "my-flag", defaultValue: false, context: nil)
     }
@@ -106,7 +113,7 @@ class LocalCacheTests: XCTestCase {
         XCTAssertEqual(provider.status, .fatal)
     }
 
-    func testEntryForAnotherKeyIsNotServedAndIsRemoved() async {
+    func testEntryForAnotherKeyIsNotServedAndIsKept() async {
         await seedCache()
         let provider = makeProvider(ScriptedNetworkingService { _, _ in Reply(status: 500) })
         let events = EventRecorder(provider.observe())
@@ -116,7 +123,7 @@ class LocalCacheTests: XCTestCase {
         await waitUntil { !events.kinds.isEmpty }
         XCTAssertEqual(events.kinds, ["error"])
         XCTAssertThrowsError(try evaluate(provider))
-        XCTAssertNil(storage.load())
+        XCTAssertNotNil(stored(for: context), "a provider for another key must not delete this entry")
     }
 
     func testExpiredEntryIsNotServed() async {
@@ -145,7 +152,7 @@ class LocalCacheTests: XCTestCase {
 
         XCTAssertEqual(provider.status, .error)
         XCTAssertThrowsError(try evaluate(provider))
-        XCTAssertNil(storage.load())
+        XCTAssertNil(stored(for: context))
     }
 
     func testFailedContextChangeWithSameKeyDropsFlags() async throws {

@@ -1,33 +1,34 @@
 import Foundation
 
-/// Opaque bytes, so implementations need no knowledge of OFREP. Calls can come from any thread.
+/// Opaque bytes, so implementations need no knowledge of OFREP. `key` is a hex cache-key hash, so several
+/// providers or users can share one backend. Calls come from one serial queue per provider, never under its lock.
 public protocol CacheStorage: AnyObject {
-    func load() -> Data?
-    func save(_ data: Data)
-    func remove()
+    func load(key: String) -> Data?
+    func save(key: String, data: Data)
+    func remove(key: String)
 }
 
 public final class InMemoryCacheStorage: CacheStorage {
     private let lock = NSLock()
-    private var data: Data?
+    private var entries: [String: Data] = [:]
 
     public init() {}
 
-    public func load() -> Data? {
+    public func load(key: String) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        return data
+        return entries[key]
     }
 
-    public func save(_ data: Data) {
+    public func save(key: String, data: Data) {
         lock.lock()
         defer { lock.unlock() }
-        self.data = data
+        entries[key] = data
     }
 
-    public func remove() {
+    public func remove(key: String) {
         lock.lock()
         defer { lock.unlock() }
-        data = nil
+        entries[key] = nil
     }
 }

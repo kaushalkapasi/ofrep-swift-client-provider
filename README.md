@@ -68,14 +68,14 @@ The provider keeps its last successful evaluation in a `CacheStorage`. When it s
 
 If the cache key changes on a context change, the previous flags are dropped right away. By default the key is a hash of the endpoint, the `Authorization` header and the `targetingKey`; `cacheKeyGenerator` can change it.
 
-The default storage, `InMemoryCacheStorage`, does not survive an app restart. To keep flags across launches, implement `CacheStorage`:
+The default storage, `InMemoryCacheStorage`, does not survive an app restart. To keep flags across launches, implement `CacheStorage`. Each entry has its own `key` (a hex hash of the cache key), so several providers can share one storage. Calls never run while the provider holds its lock:
 
 ```swift
 final class DefaultsCacheStorage: CacheStorage {
-    private let key = "my.app.ofrep.flags"
-    func load() -> Data? { UserDefaults.standard.data(forKey: key) }
-    func save(_ data: Data) { UserDefaults.standard.set(data, forKey: key) }
-    func remove() { UserDefaults.standard.removeObject(forKey: key) }
+    private func name(_ key: String) -> String { "my.app.ofrep.flags.\(key)" }
+    func load(key: String) -> Data? { UserDefaults.standard.data(forKey: name(key)) }
+    func save(key: String, data: Data) { UserDefaults.standard.set(data, forKey: name(key)) }
+    func remove(key: String) { UserDefaults.standard.removeObject(forKey: name(key)) }
 }
 
 let options = OfrepProviderOptions(
