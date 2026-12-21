@@ -15,8 +15,8 @@ public struct OfrepProviderOptions {
     /// In memory by default: nothing survives a restart unless the app supplies persistent storage.
     public var cacheStorage: CacheStorage
     public var cacheTTL: TimeInterval
-    /// Default key: the endpoint, the `Authorization` header and the targeting key.
-    public var cacheKeyGenerator: ((CacheKeyInput) -> String)?
+    /// Defaults to `defaultCacheKey`: the endpoint, the `Authorization` header and the targeting key.
+    public var cacheKeyGenerator: (CacheKeyInput) -> String
 
     var sseStreamFactory: SseStreamFactory = EventSourceStreamFactory()
     /// Window in which SSE refetch events are merged into one request.
@@ -32,7 +32,7 @@ public struct OfrepProviderOptions {
         sseEventParser: SseEventParser = DefaultSseEventParser(),
         cacheStorage: CacheStorage = InMemoryCacheStorage(),
         cacheTTL: TimeInterval = 30 * 24 * 60 * 60,
-        cacheKeyGenerator: ((CacheKeyInput) -> String)? = nil) {
+        cacheKeyGenerator: @escaping (CacheKeyInput) -> String = OfrepProviderOptions.defaultCacheKey) {
         self.endpoint = endpoint
         self.pollInterval = pollInterval
         self.headers = headers

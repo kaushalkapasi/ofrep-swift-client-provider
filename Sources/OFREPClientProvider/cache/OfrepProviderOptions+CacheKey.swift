@@ -18,12 +18,13 @@ extension OfrepProviderOptions {
             auth: headers?.first { $0.key.lowercased() == "authorization" }?.value,
             targetingKey: context?.getTargetingKey(),
             context: context)
-        let material = cacheKeyGenerator?(input) ?? Self.defaultCacheKey(input)
+        let material = cacheKeyGenerator(input)
         return SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     /// A JSON array keeps field boundaries unambiguous and a missing value distinct from an empty one.
-    static func defaultCacheKey(_ input: CacheKeyInput) -> String {
+    /// A custom generator can call this and append its own fields.
+    public static func defaultCacheKey(_ input: CacheKeyInput) -> String {
         let json = try? JSONEncoder().encode([input.url, input.auth, input.targetingKey])
         return String(decoding: json ?? Data(), as: UTF8.self)
     }
