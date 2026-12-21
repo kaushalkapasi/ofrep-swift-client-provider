@@ -197,6 +197,17 @@ class LocalCacheTests: XCTestCase {
         XCTAssertEqual(events.kinds, ["ready", "stale", "ready"])
     }
 
+    func testContextChangeWithSameKeyDropsETag() async {
+        let network = ScriptedNetworkingService { _, _ in Self.reply("a") }
+        let api = OpenFeatureAPI()
+        await api.setProviderAndWait(provider: makeProvider(network), initialContext: context)
+        await api.setEvaluationContextAndWait(evaluationContext: ImmutableContext(
+            targetingKey: "user-1", structure: ImmutableStructure(attributes: ["plan": .string("pro")])))
+
+        XCTAssertEqual(network.requests.count, 2)
+        XCTAssertNil(network.requests.last?.value(forHTTPHeaderField: "If-None-Match"))
+    }
+
     func testDefaultCacheKeyIsInjective() {
         func key(_ url: String, _ auth: String?, _ targetingKey: String?) -> String {
             OfrepProviderOptions.defaultCacheKey(

@@ -176,12 +176,16 @@ public class OfrepClientProvider: FeatureProvider {
             self.sseManager.close()
             // Another cache key means other flags: drop the previous ones, in memory and in storage, right away.
             let oldKey = self.options.cacheKeyHash(for: oldContext)
-            if oldKey != self.options.cacheKeyHash(for: newContext) {
+            let keyChanged = oldKey != self.options.cacheKeyHash(for: newContext)
+            if keyChanged, let store = self.store {
                 // Queued after the generation bump: any earlier save for the old key runs first, later ones are skipped.
-                if let store = self.store { Self.storageQueue.async { store.remove(key: oldKey) } }
-                self.locked {
+                Self.storageQueue.async { store.remove(key: oldKey) }
+            }
+            self.locked {
+                // Always: the key ignores most attributes, so a 304 could confirm flags evaluated for the old ones.
+                self.etag = nil
+                if keyChanged {
                     self.inMemoryCache = nil
-                    self.etag = nil
                     self.servingPersisted = false
                 }
             }
