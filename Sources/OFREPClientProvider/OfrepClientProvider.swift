@@ -216,18 +216,6 @@ public class OfrepClientProvider: FeatureProvider {
         }
     }
 
-    private static func eventDetails(for error: Error) -> ProviderEventDetails {
-        switch error {
-        case let error as OpenFeatureError:
-            // OpenFeatureError has no localizedDescription of its own; its description is the readable one.
-            return ProviderEventDetails(message: error.description, errorCode: error.errorCode())
-        case OfrepError.apiUnauthorizedError, OfrepError.forbiddenError:
-            return ProviderEventDetails(message: error.localizedDescription, errorCode: .providerFatal)
-        default:
-            return ProviderEventDetails(message: error.localizedDescription, errorCode: .general)
-        }
-    }
-
     func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
@@ -292,24 +280,9 @@ public class OfrepClientProvider: FeatureProvider {
 
 }
 
-// MARK: - Errors and background refresh
+// MARK: - Background refresh
 
 extension OfrepClientProvider {
-    private static func bulkError(for response: OfrepEvaluationResponse) -> OpenFeatureError {
-        switch response.errorCode {
-        case .providerNotReady:
-            return .providerNotReadyError
-        case .parseError:
-            return .parseError(message: response.errorDetails ?? "impossible to parse")
-        case .targetingKeyMissing:
-            return .targetingKeyMissingError
-        case .invalidContext:
-            return .invalidContextError
-        default:
-            return .generalError(message: response.errorDetails ?? "the OFREP API returned an error")
-        }
-    }
-
     private func startPolling(pollInterval: TimeInterval, session: Int) {
         // Created and resumed under the lock: a shutdown can't slip in between,
         // and a suspended source must never be released.
